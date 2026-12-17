@@ -3,7 +3,6 @@ package tv.own.owntv.core.companion
 import android.content.Context
 import android.util.Log
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
@@ -185,6 +184,13 @@ class CompanionHttpServer(
                         // A cut-off upload or a read timeout. The socket closes unanswered, so the phone
                         // page reports it could not reach the TV and offers to send again.
                         Log.w(TAG, "Companion request dropped: ${e.javaClass.simpleName}")
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: RuntimeException) {
+                        // Anything on the LAN can talk to this socket. Whatever one request trips over,
+                        // it must cost that request only: an exception escaping here reaches the
+                        // thread's uncaught handler and kills the app.
+                        Log.w(TAG, "Companion request failed: ${e.javaClass.simpleName}")
                     } finally {
                         inFlight.release()
                     }
@@ -197,191 +203,193 @@ class CompanionHttpServer(
 
     private suspend fun handleClient(client: Socket) {
         client.use { socket ->
-            // Backup/image uploads can be several MB over Wi-Fi; give them more headroom than a tiny form post.
-            socket.soTimeout = if (mode == CompanionMode.BACKUP_RESTORE || mode == CompanionMode.IMAGE_UPLOAD || mode == CompanionMode.LOCAL_SYNC) 30_000 else 10_000
-            val input = BufferedInputStream(socket.getInputStream())
-            // Resolve one locale context for the whole request. This keeps every error and page in a
-            // single effective locale even if the user changes the app language while a request is
-            // being parsed, and avoids rebuilding a ContextWrapper for each field/error branch.
-            val pageContext = localizedContext()
-            fun localized(id: Int): String = pageContext.getString(id)
-            val requestLine = readLine(input) ?: return sendText(socket, 400, localized(R.string.companion_error_bad_request))
-            val parts = requestLine.split(' ')
-            if (parts.size < 3) return sendText(socket, 400, localized(R.string.companion_error_bad_request))
-
-            val method = parts[0].uppercase()
-            val rawPath = parts[1]
-            val path = rawPath.substringBefore('?')
-            val query = rawPath.substringAfter('?', "")
-            val queryPin = CompanionHttpProtocol.parseQuery(query)["pin"].orEmpty()
-
-            val headers = LinkedHashMap<String, String>()
-            while (true) {
-                val line = readLine(input) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon <= 0) continue
-                headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+            try {
+                serve(socket)
+            } catch (e: CompanionHttpProtocol.BadRequestException) {
+                Log.w(TAG, "Companion request refused: ${e.message}")
+                sendText(socket, 400, localizedContext().getString(R.string.companion_error_bad_request))
             }
-
-            // Font asset for the web form (no PIN needed — it is only a font).
-            if (method == "GET" && path == "/lora.ttf") {
-                val bytes = fontBytes
-                return if (bytes != null) sendBytes(socket, 200, "font/ttf", bytes) else sendText(socket, 404, localized(R.string.companion_error_not_found))
-            }
-
-            // Landing: a correct PIN in the query (e.g. the "send another" link) skips straight to the
-            // page for the current mode; otherwise show the PIN gate.
-            if (method == "GET" && (path == "/" || path == "/index.html")) {
-                if (pinOk(queryPin)) {
-                    pinAccepted()
-                    return sendHtml(socket, 200, authedPage(pageContext))
-                }
-                // An empty PIN is just someone opening the link, not a guess — only count real ones.
-                if (queryPin.isNotBlank() && pinRejected()) return sendText(socket, 403, lockoutMessage(pageContext))
-                return sendHtml(
-                    socket,
-                    200,
-                    CompanionHtml.pinPage(pageContext, if (queryPin.isNotBlank()) pinMismatchMessage(pageContext) else null),
-                )
-            }
-
-            // PIN submission from the gate.
-            if (method == "POST" && path == "/") {
-                val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
-                    ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
-                val submitted = CompanionHttpProtocol.parseQuery(body)["pin"].orEmpty()
-                if (pinOk(submitted)) {
-                    pinAccepted()
-                    return sendHtml(socket, 200, authedPage(pageContext))
-                }
-                if (pinRejected()) return sendText(socket, 403, lockoutMessage(pageContext))
-                return sendHtml(socket, 200, CompanionHtml.pinPage(pageContext, pinMismatchMessage(pageContext)))
-            }
-
-            // --- local sync (LOCAL_SYNC mode) — no web page: the other OwnTV app talks here directly.
-
-            // Who is this? Answered to a device holding the PIN or an already-issued pairing secret,
-            // so a phone can show "Living Room TV" before anyone commits to anything.
-            if (method == "GET" && path == "/sync/hello") {
-                if (mode != CompanionMode.LOCAL_SYNC) return sendText(socket, 404, localized(R.string.companion_error_not_found))
-                if (!requireSyncAuth(queryPin.ifBlank { headers["x-companion-pin"].orEmpty() })) {
-                    return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                }
-                return sendJson(socket, 200, syncInfo())
-            }
-
-            // Pairing. The PIN and only the PIN: a secret cannot mint another secret, so one leaked
-            // pairing can never widen itself into a second device the user never approved.
-            if (method == "POST" && path == "/sync/pair") {
-                if (mode != CompanionMode.LOCAL_SYNC) return sendText(socket, 404, localized(R.string.companion_error_not_found))
-                if (!requirePin(queryPin.ifBlank { headers["x-companion-pin"].orEmpty() })) {
-                    return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                }
-                val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
-                    ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
-                val fields = CompanionHttpProtocol.parseQuery(body)
-                val name = fields["name"].orEmpty().take(64)
-                // Who the caller is, so re-pairing updates its row instead of adding a second one.
-                // Blank from a build older than this one — the caller then gets a random id as before.
-                val deviceId = fields["id"].orEmpty().take(64)
-                // The address is the socket's, not something the caller claims: a host has to be
-                // able to reach back later, and a device that lies about where it is would only be
-                // making itself unreachable.
-                val remoteAddress = socket.inetAddress?.hostAddress.orEmpty()
-                val secret = onPair(name, remoteAddress, deviceId)
-                    ?: return sendText(socket, 500, localized(R.string.companion_error_pair_failed))
-                return sendJson(socket, 200, org.json.JSONObject().put("secret", secret).toString())
-            }
-
-            // Backup download (BACKUP_DOWNLOAD mode) — PIN required, streams the exported container.
-            // `/backup.json` stays routed here: the old path costs nothing to keep and a remote browser that
-            // bookmarked it still works. What it serves is whatever export produced — a `.own` file.
-            if (method == "GET" && (path == "/backup.own" || path == "/backup.json")) {
-                val headerPin = headers["x-companion-pin"].orEmpty()
-                if (!requireSyncAuth(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                val file = downloadFile
-                val bytes = file?.takeIf { it.exists() }?.let { runCatching { it.readBytes() }.getOrNull() }
-                    ?: return sendText(socket, 404, localized(R.string.companion_error_no_backup))
-                return sendDownload(socket, bytes, file.name)
-            }
-
-            // Backup upload (BACKUP_RESTORE mode) — PIN required, JSON body is the backup file.
-            if (method == "POST" && path == "/backup") {
-                val headerPin = headers["x-companion-pin"].orEmpty()
-                if (!requireSyncAuth(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
-                    ?: return sendText(socket, 413, localized(R.string.companion_error_backup_too_large))
-                if (body.isBlank()) return sendText(socket, 400, localized(R.string.companion_error_empty_backup))
-                onBackup(body)
-                return sendHtml(socket, 200, CompanionHtml.backupSentPage(pageContext, pin))
-            }
-
-            // Background-image upload (IMAGE_UPLOAD mode) — PIN required. Body is a base64 data-URL
-            // (`data:image/jpeg;base64,...`) produced by the web page's FileReader; decoding it here
-            // keeps binary handling out of the socket path.
-            if (method == "POST" && path == "/background") {
-                val headerPin = headers["x-companion-pin"].orEmpty()
-                if (!requirePin(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
-                    ?: return sendText(socket, 413, localized(R.string.companion_error_image_too_large))
-                val decoded = decodeImageDataUrl(body) ?: return sendText(socket, 400, localized(R.string.companion_error_invalid_image))
-                onImage(decoded.first, decoded.second)
-                return sendHtml(socket, 200, CompanionHtml.imageSentPage(pageContext, pin))
-            }
-
-            if (method == "POST" && path == "/serviceconfig") {
-                val headerPin = headers["x-companion-pin"].orEmpty()
-                if (!requirePin(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
-                    ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
-                val fields = CompanionHttpProtocol.parseQuery(body)
-                val key = fields["apiKey"].orEmpty().trim()
-                val url = fields["serverUrl"].orEmpty().trim()
-                // Credentials belong to the OpenSubtitles page only; dropped outright in TMDB mode so
-                // a hand-crafted POST can't push an account into a flow that has no use for one.
-                val credentials = mode == CompanionMode.OPEN_SUBTITLES_CONFIG
-                val username = if (credentials) fields["username"].orEmpty().trim() else ""
-                // NOT trimmed: leading/trailing spaces can be part of a password, and silently eating
-                // them would produce an "invalid credentials" the user cannot explain.
-                val password = if (credentials) fields["password"].orEmpty() else ""
-                if (key.isBlank() && url.isBlank() && username.isBlank() && password.isEmpty()) {
-                    return sendText(socket, 400, localized(
-                        if (credentials) R.string.companion_service_config_empty_account
-                        else R.string.companion_service_config_empty
-                    ))
-                }
-                if (key.isNotBlank() && !Regex("^[A-Za-z0-9._-]{8,256}$").matches(key)) return sendText(socket, 400, localized(R.string.companion_service_config_invalid_key))
-                if (url.isNotBlank() && runCatching { java.net.URI(url).let { it.scheme == "https" && !it.host.isNullOrBlank() } }.getOrDefault(false).not()) return sendText(socket, 400, localized(R.string.companion_service_config_invalid_url))
-                // Length-bounded only. A password may legitimately contain anything, and OpenSubtitles
-                // does not publish a username charset — rejecting on a guessed pattern would lock real
-                // accounts out with no way for the user to tell why.
-                if (username.length > 256 || password.length > 256) {
-                    return sendText(socket, 400, localized(R.string.companion_service_config_invalid_credentials))
-                }
-                onServiceConfig(CompanionServiceConfig(key, url, username, password))
-                return sendHtml(socket, 200, CompanionHtml.serviceConfigSentPage(pageContext, pin))
-            }
-
-            // Source submissions — PIN required (query or header), else 401.
-            if (method == "POST" && (path == "/xtream" || path == "/m3u" || path == "/stalker")) {
-                val headerPin = headers["x-companion-pin"].orEmpty()
-                if (!requirePin(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
-                val fallback = when (path) {
-                    "/stalker" -> SourceType.STALKER
-                    "/m3u" -> SourceType.M3U
-                    else -> SourceType.XTREAM
-                }
-                val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
-                    ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
-                val payload = CompanionHttpProtocol.parsePayload(headers["content-type"], body, fallback)
-                    ?: return sendText(socket, 400, localized(R.string.companion_error_missing_fields))
-                onPayload(payload)
-                return sendHtml(socket, 200, CompanionHtml.savedPage(pageContext, payload, pin))
-            }
-
-            sendText(socket, 404, localized(R.string.companion_error_not_found))
         }
+    }
+
+    private suspend fun serve(socket: Socket) {
+        // Backup/image uploads can be several MB over Wi-Fi; give them more headroom than a tiny form post.
+        socket.soTimeout = if (mode == CompanionMode.BACKUP_RESTORE || mode == CompanionMode.IMAGE_UPLOAD || mode == CompanionMode.LOCAL_SYNC) 30_000 else 10_000
+        val input = BufferedInputStream(socket.getInputStream())
+        // Resolve one locale context for the whole request. This keeps every error and page in a
+        // single effective locale even if the user changes the app language while a request is
+        // being parsed, and avoids rebuilding a ContextWrapper for each field/error branch.
+        val pageContext = localizedContext()
+        fun localized(id: Int): String = pageContext.getString(id)
+        val requestLine = CompanionHttpProtocol.readLine(input) ?: return sendText(socket, 400, localized(R.string.companion_error_bad_request))
+        val parts = requestLine.split(' ')
+        if (parts.size < 3) return sendText(socket, 400, localized(R.string.companion_error_bad_request))
+
+        val method = parts[0].uppercase()
+        val rawPath = parts[1]
+        val path = rawPath.substringBefore('?')
+        val query = rawPath.substringAfter('?', "")
+        val queryPin = CompanionHttpProtocol.parseQuery(query)["pin"].orEmpty()
+
+        val headers = CompanionHttpProtocol.readHeaders(input)
+
+        // Font asset for the web form (no PIN needed — it is only a font).
+        if (method == "GET" && path == "/lora.ttf") {
+            val bytes = fontBytes
+            return if (bytes != null) sendBytes(socket, 200, "font/ttf", bytes) else sendText(socket, 404, localized(R.string.companion_error_not_found))
+        }
+
+        // Landing: a correct PIN in the query (e.g. the "send another" link) skips straight to the
+        // page for the current mode; otherwise show the PIN gate.
+        if (method == "GET" && (path == "/" || path == "/index.html")) {
+            if (pinOk(queryPin)) {
+                pinAccepted()
+                return sendHtml(socket, 200, authedPage(pageContext))
+            }
+            // An empty PIN is just someone opening the link, not a guess — only count real ones.
+            if (queryPin.isNotBlank() && pinRejected()) return sendText(socket, 403, lockoutMessage(pageContext))
+            return sendHtml(
+                socket,
+                200,
+                CompanionHtml.pinPage(pageContext, if (queryPin.isNotBlank()) pinMismatchMessage(pageContext) else null),
+            )
+        }
+
+        // PIN submission from the gate.
+        if (method == "POST" && path == "/") {
+            val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
+                ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
+            val submitted = CompanionHttpProtocol.parseQuery(body)["pin"].orEmpty()
+            if (pinOk(submitted)) {
+                pinAccepted()
+                return sendHtml(socket, 200, authedPage(pageContext))
+            }
+            if (pinRejected()) return sendText(socket, 403, lockoutMessage(pageContext))
+            return sendHtml(socket, 200, CompanionHtml.pinPage(pageContext, pinMismatchMessage(pageContext)))
+        }
+
+        // --- local sync (LOCAL_SYNC mode) — no web page: the other OwnTV app talks here directly.
+
+        // Who is this? Answered to a device holding the PIN or an already-issued pairing secret,
+        // so a phone can show "Living Room TV" before anyone commits to anything.
+        if (method == "GET" && path == "/sync/hello") {
+            if (mode != CompanionMode.LOCAL_SYNC) return sendText(socket, 404, localized(R.string.companion_error_not_found))
+            if (!requireSyncAuth(queryPin.ifBlank { headers["x-companion-pin"].orEmpty() })) {
+                return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            }
+            return sendJson(socket, 200, syncInfo())
+        }
+
+        // Pairing. The PIN and only the PIN: a secret cannot mint another secret, so one leaked
+        // pairing can never widen itself into a second device the user never approved.
+        if (method == "POST" && path == "/sync/pair") {
+            if (mode != CompanionMode.LOCAL_SYNC) return sendText(socket, 404, localized(R.string.companion_error_not_found))
+            if (!requirePin(queryPin.ifBlank { headers["x-companion-pin"].orEmpty() })) {
+                return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            }
+            val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
+                ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
+            val fields = CompanionHttpProtocol.parseQuery(body)
+            val name = fields["name"].orEmpty().take(64)
+            // Who the caller is, so re-pairing updates its row instead of adding a second one.
+            // Blank from a build older than this one — the caller then gets a random id as before.
+            val deviceId = fields["id"].orEmpty().take(64)
+            // The address is the socket's, not something the caller claims: a host has to be
+            // able to reach back later, and a device that lies about where it is would only be
+            // making itself unreachable.
+            val remoteAddress = socket.inetAddress?.hostAddress.orEmpty()
+            val secret = onPair(name, remoteAddress, deviceId)
+                ?: return sendText(socket, 500, localized(R.string.companion_error_pair_failed))
+            return sendJson(socket, 200, org.json.JSONObject().put("secret", secret).toString())
+        }
+
+        // Backup download (BACKUP_DOWNLOAD mode) — PIN required, streams the exported container.
+        // `/backup.json` stays routed here: the old path costs nothing to keep and a remote browser that
+        // bookmarked it still works. What it serves is whatever export produced — a `.own` file.
+        if (method == "GET" && (path == "/backup.own" || path == "/backup.json")) {
+            val headerPin = headers["x-companion-pin"].orEmpty()
+            if (!requireSyncAuth(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            val file = downloadFile
+            val bytes = file?.takeIf { it.exists() }?.let { runCatching { it.readBytes() }.getOrNull() }
+                ?: return sendText(socket, 404, localized(R.string.companion_error_no_backup))
+            return sendDownload(socket, bytes, file.name)
+        }
+
+        // Backup upload (BACKUP_RESTORE mode) — PIN required, JSON body is the backup file.
+        if (method == "POST" && path == "/backup") {
+            val headerPin = headers["x-companion-pin"].orEmpty()
+            if (!requireSyncAuth(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
+                ?: return sendText(socket, 413, localized(R.string.companion_error_backup_too_large))
+            if (body.isBlank()) return sendText(socket, 400, localized(R.string.companion_error_empty_backup))
+            onBackup(body)
+            return sendHtml(socket, 200, CompanionHtml.backupSentPage(pageContext, pin))
+        }
+
+        // Background-image upload (IMAGE_UPLOAD mode) — PIN required. Body is a base64 data-URL
+        // (`data:image/jpeg;base64,...`) produced by the web page's FileReader; decoding it here
+        // keeps binary handling out of the socket path.
+        if (method == "POST" && path == "/background") {
+            val headerPin = headers["x-companion-pin"].orEmpty()
+            if (!requirePin(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
+                ?: return sendText(socket, 413, localized(R.string.companion_error_image_too_large))
+            val decoded = decodeImageDataUrl(body) ?: return sendText(socket, 400, localized(R.string.companion_error_invalid_image))
+            onImage(decoded.first, decoded.second)
+            return sendHtml(socket, 200, CompanionHtml.imageSentPage(pageContext, pin))
+        }
+
+        if (method == "POST" && path == "/serviceconfig") {
+            val headerPin = headers["x-companion-pin"].orEmpty()
+            if (!requirePin(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
+                ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
+            val fields = CompanionHttpProtocol.parseQuery(body)
+            val key = fields["apiKey"].orEmpty().trim()
+            val url = fields["serverUrl"].orEmpty().trim()
+            // Credentials belong to the OpenSubtitles page only; dropped outright in TMDB mode so
+            // a hand-crafted POST can't push an account into a flow that has no use for one.
+            val credentials = mode == CompanionMode.OPEN_SUBTITLES_CONFIG
+            val username = if (credentials) fields["username"].orEmpty().trim() else ""
+            // NOT trimmed: leading/trailing spaces can be part of a password, and silently eating
+            // them would produce an "invalid credentials" the user cannot explain.
+            val password = if (credentials) fields["password"].orEmpty() else ""
+            if (key.isBlank() && url.isBlank() && username.isBlank() && password.isEmpty()) {
+                return sendText(socket, 400, localized(
+                    if (credentials) R.string.companion_service_config_empty_account
+                    else R.string.companion_service_config_empty
+                ))
+            }
+            if (key.isNotBlank() && !Regex("^[A-Za-z0-9._-]{8,256}$").matches(key)) return sendText(socket, 400, localized(R.string.companion_service_config_invalid_key))
+            if (url.isNotBlank() && runCatching { java.net.URI(url).let { it.scheme == "https" && !it.host.isNullOrBlank() } }.getOrDefault(false).not()) return sendText(socket, 400, localized(R.string.companion_service_config_invalid_url))
+            // Length-bounded only. A password may legitimately contain anything, and OpenSubtitles
+            // does not publish a username charset — rejecting on a guessed pattern would lock real
+            // accounts out with no way for the user to tell why.
+            if (username.length > 256 || password.length > 256) {
+                return sendText(socket, 400, localized(R.string.companion_service_config_invalid_credentials))
+            }
+            onServiceConfig(CompanionServiceConfig(key, url, username, password))
+            return sendHtml(socket, 200, CompanionHtml.serviceConfigSentPage(pageContext, pin))
+        }
+
+        // Source submissions — PIN required (query or header), else 401.
+        if (method == "POST" && (path == "/xtream" || path == "/m3u" || path == "/stalker")) {
+            val headerPin = headers["x-companion-pin"].orEmpty()
+            if (!requirePin(queryPin.ifBlank { headerPin })) return sendText(socket, 401, localized(R.string.companion_error_unauthorized))
+            val fallback = when (path) {
+                "/stalker" -> SourceType.STALKER
+                "/m3u" -> SourceType.M3U
+                else -> SourceType.XTREAM
+            }
+            val body = CompanionHttpProtocol.readBody(input, headers, CompanionHttpProtocol.maxBodyBytes(path))
+                ?: return sendText(socket, 413, localized(R.string.companion_error_body_too_large))
+            val payload = CompanionHttpProtocol.parsePayload(headers["content-type"], body, fallback)
+                ?: return sendText(socket, 400, localized(R.string.companion_error_missing_fields))
+            onPayload(payload)
+            return sendHtml(socket, 200, CompanionHtml.savedPage(pageContext, payload, pin))
+        }
+
+        sendText(socket, 404, localized(R.string.companion_error_not_found))
     }
 
     private fun pinOk(candidate: String): Boolean = pin.isNotBlank() && CompanionHttpProtocol.pinEquals(candidate, pin)
@@ -519,20 +527,6 @@ class CompanionHttpServer(
                 out.flush()
             }
         }
-    }
-
-    private fun readLine(input: BufferedInputStream): String? {
-        val buffer = ByteArrayOutputStream()
-        while (true) {
-            val next = input.read()
-            if (next == -1) {
-                if (buffer.size() == 0) return null
-                break
-            }
-            if (next == '\n'.code) break
-            if (next != '\r'.code) buffer.write(next)
-        }
-        return buffer.toString(StandardCharsets.UTF_8.name())
     }
 
     /**
