@@ -2,7 +2,10 @@ package tv.own.owntv.core.sync.local
 
 import android.util.Base64
 import android.util.Log
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
@@ -40,7 +43,7 @@ class LocalSyncClient {
     suspend fun hello(address: String, port: Int, credential: String): Result<RemoteDevice> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val json = JSONObject(get(url(address, port, "/sync/hello"), credential).toString(Charsets.UTF_8))
+                val json = JSONObject(get(url(address, port, "/sync/hello"), credential, SMALL_RESPONSE_LIMIT).toString(Charsets.UTF_8))
                 RemoteDevice(
                     name = json.optString("name"),
                     appVersion = json.optString("app"),
@@ -71,7 +74,7 @@ class LocalSyncClient {
     suspend fun fetch(address: String, port: Int, credential: String, into: File): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = get(url(address, port, "/backup.own"), credential)
+                val bytes = get(url(address, port, "/backup.own"), credential, BACKUP_RESPONSE_LIMIT)
                 if (bytes.isEmpty()) error("Empty payload")
                 into.writeBytes(bytes)
                 into
@@ -100,10 +103,10 @@ class LocalSyncClient {
         return URL("http://$host:$port$path")
     }
 
-    private fun get(url: URL, credential: String): ByteArray = open(url, credential).run {
+    private fun get(url: URL, credential: String, limit: Int): ByteArray = open(url, credential).run {
         requestMethod = "GET"
         connectOrThrow(this)
-        inputStream.use { it.readBytes() }.also { disconnect() }
+        inputStream.use { readBounded(it, limit) }.also { disconnect() }
     }
 
     private fun post(url: URL, credential: String, body: String, contentType: String): String =
@@ -115,7 +118,7 @@ class LocalSyncClient {
             setFixedLengthStreamingMode(bytes.size)
             outputStream.use { it.write(bytes) }
             connectOrThrow(this)
-            inputStream.use { it.readBytes() }.toString(Charsets.UTF_8).also { disconnect() }
+            inputStream.use { readBounded(it, SMALL_RESPONSE_LIMIT) }.toString(Charsets.UTF_8).also { disconnect() }
         }
 
     private fun open(url: URL, credential: String): HttpURLConnection =
@@ -136,12 +139,34 @@ class LocalSyncClient {
         throw LocalSyncHttpException(code)
     }
 
-    private companion object {
-        const val TAG = "LocalSyncClient"
-        const val CONNECT_TIMEOUT_MS = 8_000
+    internal companion object {
+        private const val TAG = "LocalSyncClient"
+
+        /** `/sync/hello` and `/sync/pair` answer a few hundred bytes of JSON. */
+        internal const val SMALL_RESPONSE_LIMIT = 64 * 1024
+
+        /** A backup container. Far above any real library, but finite. */
+        internal const val BACKUP_RESPONSE_LIMIT = 64 * 1024 * 1024
+
+        /**
+         * Reads [input] to its end, refusing more than [limit] bytes. The far side is another device on
+         * the network; an endless answer used to be buffered until the app ran out of memory.
+         */
+        internal fun readBounded(input: InputStream, limit: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            val chunk = ByteArray(16 * 1024)
+            while (true) {
+                val read = input.read(chunk)
+                if (read < 0) break
+                if (out.size().toLong() + read > limit) throw IOException("Response over $limit bytes")
+                out.write(chunk, 0, read)
+            }
+            return out.toByteArray()
+        }
+        private const val CONNECT_TIMEOUT_MS = 8_000
 
         /** A whole catalogue's worth of favorites over Wi-Fi, on a television's radio. */
-        const val READ_TIMEOUT_MS = 60_000
+        private const val READ_TIMEOUT_MS = 60_000
     }
 }
 

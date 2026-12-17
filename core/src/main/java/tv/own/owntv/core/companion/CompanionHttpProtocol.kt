@@ -1,7 +1,8 @@
 package tv.own.owntv.core.companion
 
-import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import tv.own.owntv.core.model.SourceType
@@ -18,6 +19,12 @@ internal object CompanionHttpProtocol {
 
     /** PIN posts and source forms — a few hundred bytes in practice. */
     const val FORM_BODY_LIMIT = 64 * 1024
+
+    /** Request line or a single header line. Browsers send far less; anything longer is not HTTP we serve. */
+    const val MAX_LINE_BYTES = 8 * 1024
+
+    /** Header lines per request. A browser sends a dozen or two. */
+    const val MAX_HEADER_LINES = 100
 
     private const val INITIAL_BODY_BUFFER = 64 * 1024
     private const val BODY_CHUNK = 16 * 1024
@@ -52,13 +59,34 @@ internal object CompanionHttpProtocol {
     }
 
     /**
+     * A request the server must refuse with 400 rather than act on: a malformed or negative
+     * Content-Length, an over-long line, too many headers. It is an [IOException] so that a caller
+     * that only knows about dropped connections still treats it as one, never as a crash.
+     */
+    class BadRequestException(message: String) : IOException(message)
+
+    /**
+     * The declared body length, or 0 when there is no Content-Length. Only plain decimal digits are
+     * accepted: a negative value used to reach `ByteArrayOutputStream(-1)` and throw an
+     * IllegalArgumentException that took the whole app down, before any PIN was checked.
+     */
+    fun contentLength(headers: Map<String, String>): Long {
+        val raw = headers["content-length"] ?: return 0L
+        if (raw.isEmpty() || raw.length > 18 || raw.any { it !in '0'..'9' }) {
+            throw BadRequestException("Invalid Content-Length")
+        }
+        return raw.toLong()
+    }
+
+    /**
      * Read a request body without trusting Content-Length for allocation. A declared or observed
-     * body over [limit] returns null so the caller can answer 413. A body that ends before its
+     * body over [limit] returns null so the caller can answer 413. A missing body is empty, an
+     * invalid Content-Length throws [BadRequestException]. A body that ends before its
      * Content-Length throws [java.io.EOFException]: half an uploaded backup used to be kept and then
      * failed to decrypt, which the TV could only report as a wrong password.
      */
-    fun readBody(input: BufferedInputStream, headers: Map<String, String>, limit: Int): String? {
-        val declared = headers["content-length"]?.toLongOrNull() ?: 0L
+    fun readBody(input: InputStream, headers: Map<String, String>, limit: Int): String? {
+        val declared = contentLength(headers)
         if (declared > limit) return null
         if (declared == 0L) return ""
         val buffer = ByteArrayOutputStream(declared.coerceAtMost(INITIAL_BODY_BUFFER.toLong()).toInt())
@@ -74,6 +102,52 @@ internal object CompanionHttpProtocol {
         }
         if (total < declared) throw java.io.EOFException("Body ended at $total of $declared bytes")
         return buffer.toString(StandardCharsets.UTF_8.name())
+    }
+
+    /**
+     * One CRLF- or LF-terminated line, without its terminator, or null at end of stream before any
+     * byte. A line over [maxBytes] throws [BadRequestException]: an endless line used to be buffered
+     * until memory ran out.
+     */
+    fun readLine(input: InputStream, maxBytes: Int = MAX_LINE_BYTES): String? {
+        val buffer = ByteArrayOutputStream()
+        while (true) {
+            val next = input.read()
+            if (next == -1) {
+                if (buffer.size() == 0) return null
+                break
+            }
+            if (next == '\n'.code) break
+            if (next != '\r'.code) {
+                if (buffer.size() >= maxBytes) throw BadRequestException("Line too long")
+                buffer.write(next)
+            }
+        }
+        return buffer.toString(StandardCharsets.UTF_8.name())
+    }
+
+    /**
+     * Header lines up to the blank line, names lower-cased. More than [maxLines] lines throws
+     * [BadRequestException]; each line is bounded by [readLine].
+     */
+    fun readHeaders(input: InputStream, maxLines: Int = MAX_HEADER_LINES): Map<String, String> {
+        val headers = LinkedHashMap<String, String>()
+        var lines = 0
+        while (true) {
+            val line = readLine(input) ?: break
+            if (line.isEmpty()) break
+            if (++lines > maxLines) throw BadRequestException("Too many headers")
+            val colon = line.indexOf(':')
+            if (colon <= 0) continue
+            val name = line.substring(0, colon).trim().lowercase()
+            val value = line.substring(colon + 1).trim()
+            // Two different lengths for one body is request smuggling territory: refuse, don't pick one.
+            if (name == "content-length" && headers[name]?.let { it != value } == true) {
+                throw BadRequestException("Conflicting Content-Length")
+            }
+            headers[name] = value
+        }
+        return headers
     }
 
     /** Parse a submitted form/JSON body, or null when its required fields are missing. */
