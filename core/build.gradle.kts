@@ -246,6 +246,9 @@ dependencies {
     // android.jar's org.json is a stub and isReturnDefaultValues silences it; backup/restore is
     // all JSON, so the tests need the real implementation. Same reason as :app.
     testImplementation(libs.org.json)
+    // Test-only, never packaged: the same KXmlParser Android ships, behind a test copy of
+    // android.util.Xml, so broken XMLTV guides can be parsed in plain JVM tests.
+    testImplementation(libs.kxml2)
     // Virtual time for the sports repository's refresh loop (same artifact :player-core tests with).
     testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.androidx.junit)

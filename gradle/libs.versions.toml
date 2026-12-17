@@ -67,6 +67,9 @@ junit = "4.13.2"
 # Test-only: the real org.json, so JVM unit tests can exercise code built on JSONObject/JSONArray
 # (the android.jar stub returns defaults for every method under isReturnDefaultValues).
 orgJson = "20260814"
+# Test-only: KXmlParser, the XmlPullParser android.util.Xml returns on devices, so the XMLTV parser
+# can be fed broken guides on the JVM (the android.jar stub has no parser).
+kxml2 = "2.3.0"
 junitExt = "1.3.0"
 # The instrumentation runner itself. `androidx.test.ext:junit` does NOT pull it in, so without this
 # every instrumentation test crashed before its first line with ClassNotFoundException on
@@ -139,6 +142,7 @@ koin-android = { group = "io.insert-koin", name = "koin-android" }
 # Test
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 org-json = { group = "org.json", name = "json", version.ref = "orgJson" }
+kxml2 = { group = "net.sf.kxml", name = "kxml2", version.ref = "kxml2" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitExt" }
 androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
 

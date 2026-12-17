@@ -2334,7 +2334,8 @@
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvDetails.kt	onscreen
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvDetails.kt	seconds
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvDetails.kt	xmltv_ns
-1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	\0
+1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvInputGuard.kt	</tv
+3	empty	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	\0
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	Skipping malformed <channel> element
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	Skipping malformed <programme> element
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	XmltvParser
@@ -2347,6 +2348,7 @@
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	desc
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	display-name
 2	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	duplicateChannelsSkipped=${metrics.duplicateChannelsSkipped}
+1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	empty file
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	episode-num
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	http://
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	http://xmlpull.org/v1/doc/features.html#relaxed
@@ -2354,7 +2356,11 @@
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	icon
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	id
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	length
+1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	no closing </tv> (truncated or not XMLTV)
+1	log	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parse could not start — unreadable stream or unknown encoding
+1	log	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parse dropped ${guard.bytesDropped} bytes of over-long text
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parse end channels=$channels programmes=$programmes skipped=${metrics.skippedProgrammes}
+1	log	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parse incomplete: $problem
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parse progress items=$items channels=$channels programmes=$programmes skipped=${metrics.skippedProgrammes}
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parse start channelFilterSize=${normalizedFilter?.size ?: 0}
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	parseOrReadMs=$parseOrReadDelta callbackMs=$callbackDelta
@@ -2365,11 +2371,13 @@
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	src
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	start
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	stop
+1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	stopped at an unreadable position: ${stoppedOnError.message}
 2	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	system
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	title
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	totalMs=${now - startedAt}
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	totalParseOrReadMs=${metrics.parseOrReadMs} totalCallbackMs=${metrics.callbackMs}
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	units
+1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	unreadable stream or unknown encoding: ${e.message}
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	value
 1	technical	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	xmltv_ns
 1	protocol	core/src/main/java/tv/own/owntv/core/parser/XmltvParser.kt	—
@@ -2784,6 +2792,7 @@
 1	log	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	EPG sync incomplete — keeping partial (written=$writtenCount accepted=$processedCount inserted=$inserted updated=$updated skipped=$skipped)
 28	log	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	EpgRepository
 1	protocol	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	Guide has no programmes in the guide window
+1	protocol	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	Guide is not complete XMLTV (XmlPullParser): $reason
 1	room-schema	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	INSERT OR IGNORE INTO `epg_keep_history` VALUES (?)
 1	protocol	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	Portal guide source $portalSourceId no longer exists
 2	log	core/src/main/java/tv/own/owntv/core/repository/EpgRepository.kt	Unable to analyze EPG tables
