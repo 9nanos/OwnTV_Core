@@ -3124,6 +3124,11 @@
 1	preference-key	core/src/main/java/tv/own/owntv/core/settings/SettingsRepository.kt	weather_location
 2	technical	core/src/main/java/tv/own/owntv/core/settings/SourceOverrides.kt	Referer
 1	technical	core/src/main/java/tv/own/owntv/core/settings/SourceOverrides.kt	catchup
+1	log	core/src/main/java/tv/own/owntv/core/setup/BackupRestoreFlow.kt	Backup could not be read
+1	log	core/src/main/java/tv/own/owntv/core/setup/BackupRestoreFlow.kt	Backup restore aborted
+1	log	core/src/main/java/tv/own/owntv/core/setup/BackupRestoreFlow.kt	Backup restore failed
+1	log	core/src/main/java/tv/own/owntv/core/setup/BackupRestoreFlow.kt	Restore succeeded, queueing the playlist sync did not
+1	log	core/src/main/java/tv/own/owntv/core/setup/BackupRestoreFlow.kt	SourceImporter
 1	empty	core/src/main/java/tv/own/owntv/core/setup/SetupText.kt	\0
 1	protocol	core/src/main/java/tv/own/owntv/core/setup/SetupText.kt	Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG250 stbapp ver: 2 rev: 250 Safari/533.3
 1	protocol	core/src/main/java/tv/own/owntv/core/setup/SetupText.kt	Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG254 stbapp ver: 2 rev: 250 Safari/533.3
