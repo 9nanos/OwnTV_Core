@@ -388,9 +388,10 @@ class EpgRepository(
                 eligible = globallyEmpty,
                 ftsOnly = false,
             ) {
+                var parseProblem: String? = null
                 tmpFile.outputStream().use { out ->
                     http.get(url, userAgent, maxAttempts = EPG_DOWNLOAD_ATTEMPTS) { input ->
-                        XmltvParser.parse(
+                        parseProblem = XmltvParser.parse(
                             TeeInputStream(input, out),
                             onChannel = { id, name, icon ->
                                 // Ids are stored normalized (trim+lowercase) so guide lookups can use the
@@ -455,9 +456,13 @@ class EpgRepository(
                                 }
                             },
                             channelFilter = needed,
-                        )
+                        ).problem
                     }
                 }
+                // Cut short, not XMLTV at all (an HTML error page, an empty body) or unreadable: the
+                // programmes read in full are kept by the partial path below, but such a file must
+                // neither replace the cached feed nor prune what it merely failed to carry.
+                parseProblem?.let { throw IncompleteGuideException(it) }
                 if (buffer.isNotEmpty()) {
                     val batchSize = buffer.size
                     storeProgrammes(buffer.toList())
@@ -659,6 +664,16 @@ class EpgRepository(
      * synced yet" as though the sync had never run.
      */
     class NoProgrammesInWindowException : java.io.IOException("Guide has no programmes in the guide window")
+
+    /**
+     * The guide file was not complete XMLTV: cut off mid-download, an HTML error page, an empty body
+     * or an encoding the device cannot read. Whatever programmes it carried in full are still stored;
+     * the source just isn't treated as synced in full. Transient (an [java.io.IOException]): the next
+     * attempt may well get the whole file. The message names the XML parser so
+     * [tv.own.owntv.core.util.classifySyncFailure] reports it as a malformed guide.
+     */
+    class IncompleteGuideException(reason: String) :
+        java.io.IOException("Guide is not complete XMLTV (XmlPullParser): $reason")
 
     /**
      * A portal guide whose playlist has since been deleted. Definitive for the same reason — the

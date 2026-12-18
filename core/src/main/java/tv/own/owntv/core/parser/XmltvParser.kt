@@ -19,19 +19,46 @@ object XmltvParser {
     private const val TAG = "XmltvParser"
     private const val STREAM_LOG_ITEM_STEP = 10_000
 
+    /** Longest title kept; anything past it is dropped as it is read. Real titles are far shorter. */
+    internal const val MAX_TITLE_CHARS = 1_000
+
+    /** Longest description kept. Real ones run to a few hundred characters. */
+    internal const val MAX_DESC_CHARS = 10_000
+
+    /** Longest text kept for every other element (display name, category, episode, rating…). */
+    internal const val MAX_TEXT_CHARS = 1_000
+
+    /**
+     * Longest run of bytes without a `<` that reaches the XML parser. The parser collects a whole text
+     * node in memory before [readText] sees any of it, so a cap in [readText] alone cannot stop a
+     * multi-gigabyte "title" from exhausting the heap. A real XMLTV file never comes near this.
+     */
+    internal const val MAX_TEXT_RUN_BYTES = 1 shl 20
+
+    /** Thrown by [readText] when the input ends inside the element being read. */
+    private object InputEndedInsideElement : Exception() {
+        override fun fillInStackTrace(): Throwable = this
+    }
+
     /**
      * Parse an XMLTV stream. [onChannel] gets (id, displayName, iconUrl — the feed's `<icon src>`
      * channel logo, null when absent or not an http(s) URL); [onProgramme] gets
      * (channelId, startMs, stopMs, title, description, details — the optional [EpgDetails]). If
      * [channelFilter] is present, programmes whose normalized channel id is not in the set are skipped
      * before child parsing. Gzip is detected from the magic bytes.
+     *
+     * Broken input never throws here (cancellation and the callbacks' own exceptions still do): a
+     * file that ends early keeps every programme read in full and drops the one it was cut in, an
+     * unknown encoding or an HTML error page yields nothing, and over-long text is truncated. The
+     * result says whether the file was complete XMLTV — the caller decides what an incomplete one
+     * is worth (a partial guide is still stored, but must not replace a complete cache or prune).
      */
     suspend fun parse(
         input: InputStream,
         onChannel: suspend (id: String, displayName: String?, iconUrl: String?) -> Unit,
         onProgramme: suspend (channelId: String, startMs: Long, stopMs: Long, title: String, description: String?, details: EpgDetails) -> Unit,
         channelFilter: Set<String>? = null,
-    ) {
+    ): XmltvParseResult {
         val startedAt = SystemClock.elapsedRealtime()
         var lastLogAt = startedAt
         var lastParseOrReadMs = 0L
@@ -42,16 +69,28 @@ object XmltvParser {
         val seenChannelIds = HashSet<String>()
         val metrics = ParseMetrics()
         val ctx = currentCoroutineContext()
-        val stream = maybeGunzip(input)
         val parser = Xml.newPullParser()
-        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-        // Relaxed mode: real-world XMLTV feeds are frequently malformed (mismatched/unclosed tags, stray or
-        // unescaped &/< characters). KXmlParser's relaxed mode tolerates these instead of throwing
-        // "END_TAG expected …" and aborting the whole sync over a single bad tag.
-        runCatching { parser.setFeature("http://xmlpull.org/v1/doc/features.html#relaxed", true) }
-        parser.setInput(stream, null)
+        val guard: XmltvInputGuard
+        try {
+            guard = XmltvInputGuard(maybeGunzip(input), MAX_TEXT_RUN_BYTES)
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            // Relaxed mode: real-world XMLTV feeds are frequently malformed (mismatched/unclosed tags, stray or
+            // unescaped &/< characters). KXmlParser's relaxed mode tolerates these instead of throwing
+            // "END_TAG expected …" and aborting the whole sync over a single bad tag.
+            runCatching { parser.setFeature("http://xmlpull.org/v1/doc/features.html#relaxed", true) }
+            // Reads the XML declaration: an encoding the device does not know fails right here.
+            parser.setInput(guard, null)
+        } catch (e: Exception) {
+            Log.w(TAG, "parse could not start — unreadable stream or unknown encoding", e)
+            return XmltvParseResult(0, 0, "unreadable stream or unknown encoding: ${e.message}")
+        }
         Log.d(TAG, "parse start channelFilterSize=${normalizedFilter?.size ?: 0}")
 
+        // A programme is handed on only once the next one starts or the file is known to be complete:
+        // a cut-off file is closed by the relaxed parser as though it were whole, so the programme it
+        // was cut in would otherwise arrive looking complete, with a cut-off title.
+        val pending = PendingProgramme()
+        var stoppedOnError: Exception? = null
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             ctx.ensureActive()
@@ -59,7 +98,13 @@ object XmltvParser {
                 when (parser.name) {
                     // A single bad <channel>/<programme> is skipped, not fatal — keep parsing the rest.
                     "channel" -> if (readChannel(parser, onChannel, metrics, normalizedFilter, seenChannelIds)) channels++
-                    "programme" -> if (readProgramme(parser, onProgramme, metrics, normalizedFilter)) programmes++
+                    "programme" -> {
+                        if (pending.present) {
+                            pending.deliver(onProgramme, metrics)
+                            programmes++
+                        }
+                        readProgramme(parser, pending, metrics, normalizedFilter)
+                    }
                 }
                 val items = channels + programmes + metrics.skippedProgrammes + metrics.duplicateChannelsSkipped
                 if (items > 0 && items % STREAM_LOG_ITEM_STEP == 0) {
@@ -83,8 +128,28 @@ object XmltvParser {
                 }
             }
             ctx.ensureActive()
-            event = try { parser.next() } catch (e: Exception) { break } // unrecoverable position → stop, keep what we have
+            event = try {
+                parser.next()
+            } catch (e: Exception) {
+                stoppedOnError = e // unrecoverable position → stop, keep what we have
+                break
+            }
         }
+        // Whole means: the parser reached the end on its own, and the bytes held the closing </tv>. A
+        // file cut short, an HTML error page and an empty body all lack it.
+        val problem = when {
+            stoppedOnError != null -> "stopped at an unreadable position: ${stoppedOnError.message}"
+            !guard.sawClosingRootTag -> if (guard.bytesRead == 0L) "empty file" else "no closing </tv> (truncated or not XMLTV)"
+            else -> null
+        }
+        // The last programme is kept unless the file ended without its closing tags: then it is the one
+        // the file was cut in. After a read error it was complete — the one being read was dropped.
+        if (pending.present && (problem == null || stoppedOnError != null)) {
+            pending.deliver(onProgramme, metrics)
+            programmes++
+        }
+        if (guard.bytesDropped > 0) Log.w(TAG, "parse dropped ${guard.bytesDropped} bytes of over-long text")
+        if (problem != null) Log.w(TAG, "parse incomplete: $problem", stoppedOnError)
         Log.d(
             TAG,
             "parse end channels=$channels programmes=$programmes skipped=${metrics.skippedProgrammes} " +
@@ -94,6 +159,7 @@ object XmltvParser {
                 "parseOrReadMs=${metrics.parseOrReadMs} " +
                 "callbackMs=${metrics.callbackMs} totalMs=${SystemClock.elapsedRealtime() - startedAt}",
         )
+        return XmltvParseResult(channels, programmes, problem)
     }
 
     /**
@@ -101,7 +167,7 @@ object XmltvParser {
      * child elements (their markup is skipped) until the matching END_TAG. Replaces [XmlPullParser.nextText],
      * which throws "END_TAG expected" the moment an element contains anything other than plain text.
      */
-    private suspend fun readText(parser: XmlPullParser): String {
+    private suspend fun readText(parser: XmlPullParser, maxChars: Int = MAX_TEXT_CHARS): String {
         val ctx = currentCoroutineContext()
         val sb = StringBuilder()
         var depth = 1 // we're inside the element whose START_TAG we're on
@@ -109,13 +175,26 @@ object XmltvParser {
             ctx.ensureActive()
             val ev = parser.next()
             when (ev) {
-                XmlPullParser.TEXT -> if (depth == 1) parser.text?.let { sb.append(it) }
+                XmlPullParser.TEXT -> if (depth == 1) parser.text?.let { appendCapped(sb, it, maxChars) }
                 XmlPullParser.START_TAG -> depth++
                 XmlPullParser.END_TAG -> depth-- // hitting 0 consumes this element's own END_TAG
-                XmlPullParser.END_DOCUMENT -> break
+                XmlPullParser.END_DOCUMENT -> throw InputEndedInsideElement // cut off mid-text: not this element's whole text
             }
         }
         return sb.toString()
+    }
+
+    /** Appends [text] up to [maxChars] in all; past it the text is dropped, never buffered. */
+    private fun appendCapped(sb: StringBuilder, text: String, maxChars: Int) {
+        val room = maxChars - sb.length
+        if (room <= 0) return
+        if (text.length <= room) {
+            sb.append(text)
+            return
+        }
+        // Never end on half a surrogate pair.
+        val end = if (Character.isHighSurrogate(text[room - 1])) room - 1 else room
+        sb.append(text, 0, end)
     }
 
     private suspend fun readChannel(
@@ -154,11 +233,16 @@ object XmltvParser {
                         }
                     }
                     XmlPullParser.END_TAG -> if (parser.name == "channel") break
-                    XmlPullParser.END_DOCUMENT -> break
+                    XmlPullParser.END_DOCUMENT -> throw InputEndedInsideElement
                 }
             }
         } catch (c: kotlin.coroutines.cancellation.CancellationException) {
             throw c
+        } catch (e: InputEndedInsideElement) {
+            // The file ended inside this <channel>: its name may be cut off, so it is not kept.
+            if (trackedKey) seenChannelIds.remove(key)
+            metrics.parseOrReadMs += SystemClock.elapsedRealtime() - parseStart
+            return false
         } catch (e: Exception) {
             if (trackedKey) seenChannelIds.remove(key)
             recoverElement(parser, startDepth)
@@ -186,12 +270,16 @@ object XmltvParser {
         return false
     }
 
+    /**
+     * Reads one `<programme>` into [pending] (left empty when it is skipped, malformed, cut off or has
+     * no usable channel/times). The caller hands it on — see [PendingProgramme].
+     */
     private suspend fun readProgramme(
         parser: XmlPullParser,
-        onProgramme: suspend (String, Long, Long, String, String?, EpgDetails) -> Unit,
+        pending: PendingProgramme,
         metrics: ParseMetrics,
         channelFilter: Set<String>?,
-    ): Boolean {
+    ) {
         val parseStart = SystemClock.elapsedRealtime()
         val ctx = currentCoroutineContext()
         val startDepth = parser.depth
@@ -203,7 +291,7 @@ object XmltvParser {
                 metrics.parseOrReadMs += SystemClock.elapsedRealtime() - parseStart
                 metrics.skippedProgrammes++
                 metrics.programmeFilterMiss++
-                return false
+                return
             }
             metrics.programmeFilterHit++
         }
@@ -219,36 +307,67 @@ object XmltvParser {
                 ctx.ensureActive()
                 when (parser.next()) {
                     XmlPullParser.START_TAG -> when (parser.name) {
-                        "title" -> if (title.isBlank()) title = readText(parser).trim()
-                        "desc" -> if (desc == null) desc = EpgText.clean(readText(parser))
+                        "title" -> if (title.isBlank()) title = readText(parser, MAX_TITLE_CHARS).trim()
+                        "desc" -> if (desc == null) desc = EpgText.clean(readText(parser, MAX_DESC_CHARS))
                         else -> (details ?: DetailReader().also { details = it }).start(parser)
                     }
                     XmlPullParser.END_TAG -> when (parser.name) {
                         "programme" -> break
                         "rating" -> details?.inRating = false
                     }
-                    XmlPullParser.END_DOCUMENT -> break
+                    XmlPullParser.END_DOCUMENT -> throw InputEndedInsideElement
                 }
             }
         } catch (c: kotlin.coroutines.cancellation.CancellationException) {
             throw c
+        } catch (e: InputEndedInsideElement) {
+            // The file ended inside this <programme>: whatever was read of it is incomplete.
+            metrics.parseOrReadMs += SystemClock.elapsedRealtime() - parseStart
+            return
         } catch (e: Exception) {
             recoverElement(parser, startDepth)
             Log.w(TAG, "Skipping malformed <programme> element", e)
             metrics.parseOrReadMs += SystemClock.elapsedRealtime() - parseStart
-            return false
+            return
         }
         metrics.parseOrReadMs += SystemClock.elapsedRealtime() - parseStart
         if (channelId.isNotBlank() && startMs > 0 && stopMs > startMs) {
+            pending.set(channelId, startMs, stopMs, title.ifBlank { "—" }, desc, details?.result() ?: EpgDetails.NONE)
+        }
+    }
+
+    /**
+     * The one programme read but not yet handed on. Reused, so holding it back costs no allocation.
+     */
+    private class PendingProgramme {
+        var present = false
+            private set
+        private var channelId = ""
+        private var startMs = 0L
+        private var stopMs = 0L
+        private var title = ""
+        private var desc: String? = null
+        private var details: EpgDetails = EpgDetails.NONE
+
+        fun set(channelId: String, startMs: Long, stopMs: Long, title: String, desc: String?, details: EpgDetails) {
+            this.channelId = channelId
+            this.startMs = startMs
+            this.stopMs = stopMs
+            this.title = title
+            this.desc = desc
+            this.details = details
+            present = true
+        }
+
+        suspend fun deliver(onProgramme: suspend (String, Long, Long, String, String?, EpgDetails) -> Unit, metrics: ParseMetrics) {
+            present = false
             val callbackStart = SystemClock.elapsedRealtime()
             try {
-                onProgramme(channelId, startMs, stopMs, title.ifBlank { "—" }, desc, details?.result() ?: EpgDetails.NONE)
+                onProgramme(channelId, startMs, stopMs, title, desc, details)
             } finally {
                 metrics.callbackMs += SystemClock.elapsedRealtime() - callbackStart
             }
-            return true
         }
-        return false
     }
 
     /** Collects one programme's optional details; each field keeps the first value the feed gives. */
